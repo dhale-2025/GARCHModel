@@ -1,0 +1,5 @@
+---
+title: "GARCH Models in R and Python"
+---
+
+This codebook accompanies the Moodle material for Financial Analytics 2 in the Spring of 2026.

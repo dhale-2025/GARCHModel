@@ -1,0 +1,414 @@
+---
+title: "MSFT Volatility Modeling with GARCH (Python)"
+subtitle: "From exploratory diagnostics to out-of-sample volatility forecasts"
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    number-sections: true
+    code-fold: true
+    code-tools: true
+execute:
+  echo: true
+  warning: false
+  message: false
+jupyter: python3
+---
+
+## Overview
+
+This Quarto document walks through a practical volatility workflow using **Microsoft (MSFT)** daily prices:
+
+1. Pull MSFT prices and compute returns
+2. Visualize price and returns (and volatility clustering)
+3. Run **diagnostic tests**:
+   - Portmanteau **Q test** (Ljung–Box) for serial correlation (returns and squared returns)
+   - **Lagrange Multiplier (LM) test** for ARCH effects
+4. Fit a **GARCH(1,1)** model (with an option for fat tails)
+5. Evaluate on a **holdout sample** and report performance metrics
+6. Interpret outputs in plain English
+
+> Key idea: mean returns are often hard to forecast; volatility is often persistent. GARCH models the **conditional variance** (time-varying risk).
+
+---
+
+## Setup
+
+### Packages
+
+You will need these Python packages:
+
+- `yfinance` (data pull from Yahoo Finance)
+- `pandas`, `numpy`
+- `matplotlib`
+- `statsmodels` (diagnostic tests)
+- `arch` (ARCH/GARCH models)
+
+If you need to install them:
+
+```bash
+pip install yfinance pandas numpy matplotlib statsmodels arch
+```
+
+```{python}
+import warnings
+warnings.filterwarnings("ignore")
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+import yfinance as yf
+
+from statsmodels.stats.diagnostic import acorr_ljungbox, het_arch
+from arch import arch_model
+```
+
+---
+
+## Step 1 — Pull MSFT prices and compute returns
+
+### Why returns (not prices)?
+
+- **Prices** tend to trend and are usually **non-stationary**
+- **Returns** (especially log returns) are closer to **stationary**, making inference more reliable
+- Volatility models (ARCH/GARCH) are designed for **returns**
+
+```{python}
+# User choices
+TICKER = "MSFT"
+START  = "2010-01-01"
+END    = None  # None means "up to today" in yfinance
+
+# Pull data
+raw = yf.download(TICKER, start=START, end=END, auto_adjust=True, progress=False)
+
+# Use adjusted close (auto_adjust=True gives "Close" already adjusted)
+df = raw[["Close"]].rename(columns={"Close": "price"}).dropna().copy()
+df.index = pd.to_datetime(df.index)
+
+# Compute simple and log returns
+df["ret"] = df["price"].pct_change()
+df["log_ret"] = np.log(df["price"]).diff()
+
+df = df.dropna()
+
+df.head()
+```
+
+---
+
+## Step 2 — Visualize price and returns
+
+### What to look for
+
+- Prices: long-run trend (not ideal for classic time series assumptions)
+- Returns: fluctuations around ~0
+- Returns often show **volatility clustering**: calm periods and stormy periods
+
+```{python}
+plt.style.use("seaborn-v0_8-whitegrid")
+
+fig = plt.figure(figsize=(12,4))
+plt.plot(df.index, df["price"], linewidth=1.5)
+plt.title(f"{TICKER} Price (Adjusted)")
+plt.xlabel("Date")
+plt.ylabel("Price")
+plt.tight_layout()
+plt.show()
+```
+
+```{python}
+fig = plt.figure(figsize=(12,4))
+plt.plot(df.index, df["log_ret"]*100, linewidth=1.0)
+plt.title(f"{TICKER} Daily Log Returns (%)")
+plt.xlabel("Date")
+plt.ylabel("Log Return (%)")
+plt.axhline(0, linewidth=1)
+plt.tight_layout()
+plt.show()
+```
+
+```{python}
+# A quick visual proxy for clustering: absolute returns
+fig = plt.figure(figsize=(12,4))
+plt.plot(df.index, np.abs(df["log_ret"]*100), linewidth=1.0)
+plt.title(f"{TICKER} |Daily Log Returns| (%) — Volatility Clustering Proxy")
+plt.xlabel("Date")
+plt.ylabel("|Log Return| (%)")
+plt.tight_layout()
+plt.show()
+```
+
+---
+
+## Step 3 — Diagnostics before fitting GARCH
+
+### 3A) Portmanteau Q test (Ljung–Box)
+
+**Plain-English interpretation**:
+
+- Run on **returns**: tests whether returns have serial correlation (predictable patterns in the mean).
+- Run on **squared returns** (or absolute returns): tests whether volatility clusters (serial correlation in variance).
+
+For many financial series:
+
+- returns themselves show **little** autocorrelation
+- squared returns show **strong** autocorrelation → evidence that volatility is predictable
+
+```{python}
+# Choose the series for modeling
+y = df["log_ret"]
+
+# Ljung–Box on returns and squared returns
+LAGS = 20
+lb_ret = acorr_ljungbox(y, lags=LAGS, return_df=True)
+lb_sq  = acorr_ljungbox(y**2, lags=LAGS, return_df=True)
+
+lb_ret.tail(1).rename(index={LAGS:"Lag 20"})[["lb_stat","lb_pvalue"]], lb_sq.tail(1).rename(index={LAGS:"Lag 20"})[["lb_stat","lb_pvalue"]]
+```
+
+**How to read this**:
+
+- **p-value < 0.05** → reject “no autocorrelation”
+- If you reject on **squared returns**, that’s a strong hint to model volatility.
+
+---
+
+### 3B) Lagrange Multiplier (LM) test for ARCH effects
+
+**What it tests** (simple terms):
+
+> Are today’s squared residuals related to past squared residuals?  
+> If yes, volatility is not constant and ARCH/GARCH may help.
+
+```{python}
+# LM test for ARCH effects
+# maxlag is the number of lags of squared residuals checked
+LM_LAGS = 12
+lm_stat, lm_pvalue, f_stat, f_pvalue = het_arch(y, maxlag=LM_LAGS)
+
+pd.DataFrame({
+    "test": ["ARCH LM (Chi-square)", "ARCH LM (F-test)"],
+    "stat": [lm_stat, f_stat],
+    "p_value": [lm_pvalue, f_pvalue]
+})
+```
+
+**Interpretation**:
+
+- **Small p-value** → strong evidence of ARCH effects → volatility changes over time.
+
+---
+
+## Step 4 — Train/Test split (holdout sample)
+
+We evaluate forecasting performance on a holdout sample (out-of-sample).
+
+- **Train**: used to fit the model
+- **Test**: used to evaluate forecasts
+
+```{python}
+HOLDOUT_DAYS = 252  # ~1 trading year
+
+train = df.iloc[:-HOLDOUT_DAYS].copy()
+test  = df.iloc[-HOLDOUT_DAYS:].copy()
+
+y_train = train["log_ret"] * 100  # scale to percent for numerical stability
+y_test  = test["log_ret"] * 100
+
+train.shape, test.shape
+```
+
+> Why multiply by 100? Many GARCH implementations behave better numerically when returns are in percent rather than tiny decimals.
+
+---
+
+## Step 5 — Fit a GARCH model
+
+### What model are we fitting?
+
+A standard **GARCH(1,1)** variance equation looks like:
+
+$$
+\sigma_t^2 = \omega + \alpha \varepsilon_{t-1}^2 + \beta \sigma_{t-1}^2
+$$
+
+In simple terms:
+
+- **ω (omega)**: baseline variance level
+- **α (alpha)**: how strongly volatility reacts to new shocks (“news”)
+- **β (beta)**: how persistent volatility is (“memory”)
+
+### Distribution choice (Normal vs Student-t)
+
+Financial returns often have **fat tails**, so using a **Student-t** distribution for shocks is common.
+
+- `dist="normal"`: simpler, but may understate extreme moves
+- `dist="t"`: allows fat tails (often better for risk work)
+
+```{python}
+# GARCH model specification choices
+MEAN_MODEL = "Constant"  # simple mean (often adequate); alternatives: "AR", "Zero"
+VOL_MODEL  = "GARCH"
+P, Q       = 1, 1
+DIST       = "t"         # try "normal" vs "t"
+
+am = arch_model(
+    y_train,
+    mean=MEAN_MODEL,
+    vol=VOL_MODEL,
+    p=P, q=Q,
+    dist=DIST,
+    rescale=False
+)
+
+res = am.fit(disp="off")
+print(res.summary())
+```
+
+### Interpreting the output (high-level)
+
+Look for these:
+
+- **alpha[1]**: reaction to new shocks
+- **beta[1]**: persistence
+- **alpha + beta** near 1 → very persistent volatility
+- For Student-t, you’ll also see **nu** (degrees of freedom):
+  - smaller **nu** → fatter tails
+
+```{python}
+params = res.params.copy()
+alpha1 = params.get("alpha[1]", np.nan)
+beta1  = params.get("beta[1]", np.nan)
+persistence = alpha1 + beta1
+
+pd.DataFrame({
+    "alpha1 (shock reaction)": [alpha1],
+    "beta1 (persistence)": [beta1],
+    "alpha1 + beta1": [persistence]
+})
+```
+
+---
+
+## Step 6 — Forecast volatility on the holdout sample
+
+We generate 1-step-ahead forecasts of conditional variance for each day in the test period.
+
+```{python}
+# Forecast over the full horizon of the test set
+f = res.forecast(horizon=1, start=y_train.index[-1], reindex=True)
+
+# 1-step-ahead variance forecasts (percent^2)
+var_forecast = f.variance["h.1"].reindex(test.index)
+
+# Realized variance proxy: squared returns (percent^2)
+realized_var = (y_test ** 2).reindex(test.index)
+
+vol_forecast = np.sqrt(var_forecast)
+realized_vol = np.sqrt(realized_var)
+
+vol_df = pd.DataFrame({
+    "vol_forecast_pct": vol_forecast,
+    "realized_vol_pct": realized_vol
+}).dropna()
+
+vol_df.head()
+```
+
+### Plot: forecast vs realized (proxy)
+
+```{python}
+fig = plt.figure(figsize=(12,4))
+plt.plot(vol_df.index, vol_df["realized_vol_pct"], linewidth=1.0, label="Realized vol proxy (|return|)")
+plt.plot(vol_df.index, vol_df["vol_forecast_pct"], linewidth=1.5, label="GARCH forecast vol")
+plt.title(f"{TICKER} Holdout: Volatility Forecast vs Realized Proxy")
+plt.xlabel("Date")
+plt.ylabel("Volatility (%)")
+plt.legend()
+plt.tight_layout()
+plt.show()
+```
+
+> Note: "Realized volatility" here is proxied by |return| or squared return at a daily frequency. True realized volatility is usually computed from intraday data.
+
+---
+
+## Step 7 — Evaluate performance (holdout)
+
+Volatility is not observed directly; we evaluate against a proxy such as squared returns.
+
+Common, simple metrics:
+
+- **MSE** on variance: average squared error between forecast variance and realized variance proxy
+- **MAE** on variance: average absolute error
+- **QLIKE** (quasi-likelihood loss): popular for volatility forecasts (lower is better)
+
+```{python}
+vf = var_forecast.dropna()
+rv = realized_var.reindex(vf.index).dropna()
+vf = vf.reindex(rv.index)
+
+mse = np.mean((vf - rv)**2)
+mae = np.mean(np.abs(vf - rv))
+
+eps = 1e-12
+qlike = np.mean(np.log(vf + eps) + (rv / (vf + eps)))
+
+corr = np.corrcoef(np.sqrt(vf), np.sqrt(rv))[0,1]
+
+pd.DataFrame({
+    "Metric": ["MSE(var)", "MAE(var)", "QLIKE(var)", "Corr(vol_forecast, vol_realized)"],
+    "Value": [mse, mae, qlike, corr]
+})
+```
+
+### How to interpret the evaluation
+
+- **Lower MSE/MAE/QLIKE** means the model’s variance forecasts are closer to the realized proxy.
+- **Positive correlation** indicates the model tends to forecast higher volatility when volatility is indeed higher.
+
+No single metric is perfect—volatility evaluation is inherently noisy.
+
+---
+
+## Step 8 — Key options and what they mean
+
+### Mean model (`mean=`)
+
+- `"Constant"`: assume average return is constant (often fine for daily data)
+- `"Zero"`: assume mean is 0 (sometimes used for simplicity)
+- `"AR"`: allow mean to depend on past returns (rarely changes volatility results much)
+
+### Volatility model (`vol=`)
+
+- `"GARCH"`: standard workhorse
+- `"ARCH"`: simpler; can require many lags
+- `"EGARCH"`, `"GJR-GARCH"`: capture asymmetry/leverage effects (negative shocks raising volatility more)
+
+### Orders (`p`, `q`)
+
+- `p`: number of lagged variances (volatility “memory”)
+- `q`: number of lagged squared shocks (reaction to “news”)
+
+**Common default**: GARCH(1,1)
+
+### Error distribution (`dist=`)
+
+- `"normal"`: simplest; may understate tail risk
+- `"t"`: allows fat tails; often better for finance
+
+---
+
+## Conclusion
+
+You’ve built a complete volatility workflow:
+
+- Demonstrated volatility clustering visually
+- Confirmed ARCH effects statistically (LM test) and via Q test on squared returns
+- Fit a GARCH model with fat-tailed shocks
+- Produced out-of-sample volatility forecasts
+- Evaluated performance with practical metrics
+
+> Next steps: compare GARCH(1,1) vs EGARCH/GJR-GARCH, try alternative distributions, or compute realized volatility from intraday data.

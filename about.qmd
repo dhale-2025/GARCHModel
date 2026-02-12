@@ -1,0 +1,6 @@
+---
+title: "About"
+---
+
+This codebook accompanies the Financial Analytics 2 Class from Spring of 2026. It contains ARCH/GARCH model building code in both Python and R
+

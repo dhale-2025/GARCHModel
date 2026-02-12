@@ -1,0 +1,445 @@
+---
+title: "MSFT Volatility Modeling with GARCH (R)"
+subtitle: "From exploratory diagnostics to out-of-sample volatility forecasts"
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    number-sections: true
+    code-fold: true
+    code-tools: true
+execute:
+  echo: true
+  warning: false
+  message: false
+---
+
+## Overview
+
+This Quarto document walks through a practical volatility workflow using **Microsoft (MSFT)** daily prices, using **R**:
+
+1. Pull MSFT prices and compute returns
+2. Visualize price and returns (and volatility clustering)
+3. Run **diagnostic tests**:
+   - Portmanteau **Q test** (Ljung–Box) for serial correlation (returns and squared returns)
+   - **Lagrange Multiplier (LM) test** for ARCH effects
+4. Fit volatility models (GARCH family)
+5. Evaluate on a **holdout sample** and compare models
+6. Interpret outputs in plain English
+
+> Key idea: mean returns are often hard to forecast; volatility is often persistent. GARCH-family models the **conditional variance** (time-varying risk).
+
+---
+
+## Setup
+
+### Packages
+
+You will need these R packages:
+
+- `quantmod` (data pull from Yahoo Finance)
+- `xts`, `zoo`
+- `ggplot2`, `dplyr`, `tidyr`
+- `FinTS` (ARCH LM test)
+- `rugarch` (ARCH/GARCH models)
+
+Install if needed:
+
+```r
+install.packages(c("quantmod","xts","zoo","ggplot2","dplyr","tidyr","FinTS","rugarch"))
+```
+
+```{r}
+suppressPackageStartupMessages({
+  library(quantmod)
+  library(xts)
+  library(zoo)
+  library(ggplot2)
+  library(dplyr)
+  library(tidyr)
+  library(FinTS)
+  library(rugarch)
+})
+```
+
+---
+
+## Step 1 — Pull MSFT prices and compute returns
+
+### Why returns (not prices)?
+
+- **Prices** tend to trend and are usually **non-stationary**
+- **Returns** (especially log returns) are closer to **stationary**, making inference more reliable
+- Volatility models (ARCH/GARCH) are designed for **returns**
+
+```{r}
+# User choices
+TICKER <- "MSFT"
+START  <- as.Date("2010-01-01")
+
+# Pull data from Yahoo Finance
+getSymbols(TICKER, src = "yahoo", from = START, auto.assign = TRUE)
+
+px_xts <- Ad(get(TICKER))  # Adjusted close
+colnames(px_xts) <- "price"
+
+# Returns
+ret_xts     <- dailyReturn(px_xts, type = "arithmetic")
+logret_xts  <- dailyReturn(px_xts, type = "log")
+
+colnames(ret_xts) <- "ret"
+colnames(logret_xts) <- "log_ret"
+
+# Merge
+df_xts <- na.omit(merge(px_xts, ret_xts, logret_xts))
+head(df_xts)
+```
+
+---
+
+## Step 2 — Visualize price and returns
+
+### What to look for
+
+- Prices: long-run trend (not ideal for classic time series assumptions)
+- Returns: fluctuations around ~0
+- Returns often show **volatility clustering**: calm periods and stormy periods
+
+```{r}
+df_plot <- data.frame(
+  date = index(df_xts),
+  price = as.numeric(df_xts$price),
+  log_ret_pct = as.numeric(df_xts$log_ret) * 100
+)
+
+ggplot(df_plot, aes(date, price)) +
+  geom_line(linewidth = 0.7) +
+  labs(title = paste0(TICKER, " Price (Adjusted)"), x = "Date", y = "Price") +
+  theme_minimal(base_size = 12)
+```
+
+```{r}
+ggplot(df_plot, aes(date, log_ret_pct)) +
+  geom_line(linewidth = 0.6) +
+  geom_hline(yintercept = 0, linewidth = 0.4) +
+  labs(title = paste0(TICKER, " Daily Log Returns (%)"), x = "Date", y = "Log Return (%)") +
+  theme_minimal(base_size = 12)
+```
+
+```{r}
+df_plot$abs_log_ret_pct <- abs(df_plot$log_ret_pct)
+
+ggplot(df_plot, aes(date, abs_log_ret_pct)) +
+  geom_line(linewidth = 0.6) +
+  labs(title = paste0(TICKER, " |Daily Log Returns| (%) — Volatility Clustering Proxy"),
+       x = "Date", y = "|Log Return| (%)") +
+  theme_minimal(base_size = 12)
+```
+
+---
+
+## Step 3 — Diagnostics before fitting GARCH
+
+We use:
+
+- **Ljung–Box (Q test)** on returns and squared returns  
+- **ARCH LM test** to detect conditional heteroskedasticity
+
+### 3A) Portmanteau Q test (Ljung–Box)
+
+**Plain-English interpretation**:
+
+- On **returns**: tests predictable patterns in the mean
+- On **squared returns**: tests volatility clustering
+
+```{r}
+y <- as.numeric(df_xts$log_ret)  # log returns in decimals
+
+LAGS <- 20
+
+lb_ret <- Box.test(y, lag = LAGS, type = "Ljung-Box")
+lb_sq  <- Box.test(y^2, lag = LAGS, type = "Ljung-Box")
+
+data.frame(
+  series = c("returns", "squared_returns"),
+  statistic = c(lb_ret$statistic, lb_sq$statistic),
+  p_value = c(lb_ret$p.value, lb_sq$p.value)
+)
+```
+
+**How to read this**:
+
+- **p-value < 0.05** → reject “no autocorrelation”
+- Rejection on **squared returns** suggests modeling volatility.
+
+---
+
+### 3B) Lagrange Multiplier (LM) test for ARCH effects
+
+**What it tests** (simple terms):
+
+> Are today’s squared shocks related to past squared shocks?  
+> If yes, volatility is not constant and ARCH/GARCH may help.
+
+```{r}
+LM_LAGS <- 12
+arch_lm <- ArchTest(y, lags = LM_LAGS)
+
+data.frame(
+  test = "ARCH LM",
+  statistic = arch_lm$statistic,
+  p_value = arch_lm$p.value
+)
+```
+
+**Interpretation**:
+
+- **Small p-value** → strong evidence of ARCH effects → volatility changes over time.
+
+---
+
+## Step 4 — Train/Test split (holdout sample)
+
+We evaluate forecasting performance on a holdout sample (out-of-sample).
+
+```{r}
+HOLDOUT_DAYS <- 252  # ~1 trading year
+
+# Use percent returns for numerical stability
+y_all <- y * 100
+
+n <- length(y_all)
+split_idx <- n - HOLDOUT_DAYS
+
+y_train <- y_all[1:split_idx]
+y_test  <- y_all[(split_idx+1):n]
+
+test_dates <- index(df_xts)[(split_idx+1):n]
+
+c(length(y_train), length(y_test), min(test_dates), max(test_dates))
+```
+
+> Why multiply by 100? GARCH estimation is often more stable when returns are in percent rather than tiny decimals.
+
+---
+
+## Step 5 — Fit a baseline GARCH model
+
+We start with **GARCH(1,1)** and allow fat tails via a Student-t distribution.
+
+### What the parameters mean (plain English)
+
+- **omega**: baseline variance level
+- **alpha1**: how strongly volatility reacts to a new shock (“news”)
+- **beta1**: how persistent volatility is (“memory”)
+- **alpha1 + beta1** near 1: very persistent volatility (common in equities)
+
+---
+
+## Step 6 — Compare multiple volatility models
+
+We compare four common models:
+
+1. **sGARCH(1,1) with Student-t errors** (baseline)
+2. **sGARCH(1,1) with Normal errors**
+3. **eGARCH(1,1) with Student-t errors** (asymmetry)
+4. **gjrGARCH(1,1) with Student-t errors** (leverage)
+
+### 6A) Specify and fit models (same training window)
+
+In `rugarch`, `out.sample` tells the fitter to **reserve the last N observations** as holdout.
+
+```{r}
+specs <- list(
+  GARCH_t = ugarchspec(
+    variance.model = list(model = "sGARCH", garchOrder = c(1,1)),
+    mean.model     = list(armaOrder = c(0,0), include.mean = TRUE),
+    distribution.model = "std"
+  ),
+  GARCH_normal = ugarchspec(
+    variance.model = list(model = "sGARCH", garchOrder = c(1,1)),
+    mean.model     = list(armaOrder = c(0,0), include.mean = TRUE),
+    distribution.model = "norm"
+  ),
+  EGARCH_t = ugarchspec(
+    variance.model = list(model = "eGARCH", garchOrder = c(1,1)),
+    mean.model     = list(armaOrder = c(0,0), include.mean = TRUE),
+    distribution.model = "std"
+  ),
+  GJR_GARCH_t = ugarchspec(
+    variance.model = list(model = "gjrGARCH", garchOrder = c(1,1)),
+    mean.model     = list(armaOrder = c(0,0), include.mean = TRUE),
+    distribution.model = "std"
+  )
+)
+
+fits <- lapply(specs, function(sp) {
+  ugarchfit(spec = sp, data = y_all, out.sample = HOLDOUT_DAYS, solver = "hybrid")
+})
+
+names(fits)
+```
+
+---
+
+### 6B) In-sample fit diagnostics (AIC/BIC)
+
+- **Lower AIC/BIC** → better fit after penalizing complexity
+- BIC penalizes complexity more than AIC
+
+```{r}
+ic_table <- do.call(rbind, lapply(names(fits), function(nm) {
+  inf <- infocriteria(fits[[nm]])
+  data.frame(
+    Model = nm,
+    AIC = inf["Akaike", 1],
+    BIC = inf["Bayes", 1]
+  )
+})) %>% arrange(AIC)
+
+ic_table
+```
+
+---
+
+### 6C) Out-of-sample volatility forecast performance
+
+We generate **1-step-ahead rolling forecasts** across the holdout:
+
+- `n.ahead = 1`: forecast next-day volatility
+- `n.roll = HOLDOUT_DAYS - 1`: roll forward one day at a time
+
+**Realized variance proxy**: squared return (percent²)
+
+```{r}
+# Realized variance proxy on holdout
+realized_var <- y_test^2
+
+forecast_list <- lapply(fits, function(fit) {
+  fc <- ugarchforecast(fitORspec = fit, n.ahead = 1, n.roll = HOLDOUT_DAYS - 1)
+  # sigma is volatility (std dev) in percent
+  sig <- as.numeric(sigma(fc))
+  sig
+})
+
+# Make a common length alignment
+lens <- sapply(forecast_list, length)
+stopifnot(all(lens == HOLDOUT_DAYS))
+
+perf <- do.call(rbind, lapply(names(forecast_list), function(nm) {
+  vol_f <- forecast_list[[nm]]              # percent
+  var_f <- vol_f^2                          # percent^2
+  rv    <- realized_var
+
+  mse <- mean((var_f - rv)^2)
+  mae <- mean(abs(var_f - rv))
+
+  eps <- 1e-12
+  qlike <- mean(log(var_f + eps) + rv / (var_f + eps))
+
+  corr <- cor(vol_f, sqrt(rv))
+
+  data.frame(
+    Model = nm,
+    `MSE(var)` = mse,
+    `MAE(var)` = mae,
+    QLIKE = qlike,
+    `Corr(vol, realized)` = corr
+  )
+})) %>% arrange(QLIKE)
+
+perf
+```
+
+### How to choose the “best” model
+
+There is **no single perfect metric**. We look for:
+
+- Lower **QLIKE / MAE** (forecast accuracy)
+- Reasonable persistence (risk “memory” is plausible)
+- Evidence of fat tails (Student-t often helps)
+- Evidence of asymmetry (EGARCH/GJR helps if negative shocks raise volatility more)
+
+---
+
+## Step 7 — Parameter comparison tables
+
+Parameter tables help explain **why** one model might be better.
+
+```{r}
+extract_params <- function(fit) {
+  cf <- coef(fit)
+  out <- c(
+    omega = ifelse("omega" %in% names(cf), cf["omega"], NA),
+    alpha1 = ifelse("alpha1" %in% names(cf), cf["alpha1"], NA),
+    beta1  = ifelse("beta1"  %in% names(cf), cf["beta1"],  NA),
+    gamma1 = ifelse("gamma1" %in% names(cf), cf["gamma1"], NA),
+    shape  = ifelse("shape"  %in% names(cf), cf["shape"],  NA) # Student-t df proxy in rugarch
+  )
+  out["alpha+beta"] <- out["alpha1"] + out["beta1"]
+  out
+}
+
+param_df <- do.call(rbind, lapply(names(fits), function(nm) {
+  p <- extract_params(fits[[nm]])
+  data.frame(Model = nm, t(round(p, 4)))
+}))
+
+param_df
+```
+
+### How to interpret this table (simple rules)
+
+- **alpha1 + beta1 close to 1**: volatility is very persistent
+- **higher alpha1**: volatility reacts more to shocks
+- **higher beta1**: volatility decays more slowly
+- **gamma1 > 0** (GJR): leverage effect (bad news increases vol more)
+- **shape** (Student-t): lower values → fatter tails than Normal
+
+---
+
+## Step 8 — Visual overlay: Holdout volatility forecasts by model
+
+A visual overlay is often the most intuitive check:
+
+- Do models spike in high-vol periods?
+- Do they decay at a realistic pace?
+- Do asymmetry models behave differently after negative-return runs?
+
+```{r}
+overlay_df <- data.frame(
+  date = test_dates,
+  realized_abs = abs(y_test)
+)
+
+for (nm in names(forecast_list)) {
+  overlay_df[[nm]] <- forecast_list[[nm]]
+}
+
+overlay_long <- overlay_df %>%
+  pivot_longer(cols = -date, names_to = "series", values_to = "vol")
+
+ggplot(overlay_long, aes(date, vol, color = series)) +
+  geom_line(linewidth = 0.7) +
+  labs(
+    title = paste0(TICKER, " Holdout: Volatility Forecast Overlay by Model"),
+    x = "Date",
+    y = "Volatility (%) / |Return| (%)",
+    color = ""
+  ) +
+  theme_minimal(base_size = 12) +
+  guides(color = guide_legend(ncol = 2))
+```
+
+### What to look for in the overlay
+
+- **Tail periods:** does the model respond quickly to shocks?
+- **Persistence:** after a spike, does volatility decay realistically?
+- **Asymmetry:** do EGARCH/GJR produce higher vol after negative-return stretches?
+- **Simplicity vs benefit:** if complexity helps only marginally, a simpler model may be preferred.
+
+---
+
+## Final takeaway
+
+> **Model selection in volatility modeling balances statistical fit, forecast performance, and economic realism — not one metric alone.**
